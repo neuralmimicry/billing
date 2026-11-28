@@ -932,3 +932,22 @@ def test_dashboard_html_redirects_when_unauthenticated(monkeypatch):
 
     assert response.status_code == 302
     assert response.headers["Location"].endswith("/login?next=%2Fbilling")
+
+
+def test_debug_service_access_header_is_ignored_behind_customers(monkeypatch):
+    customers = FakeCustomersClient(
+        sessions={"alice-token": {"authenticated": True, "user": "alice", "role": "user", "groups": ["user"]}}
+    )
+    app = _build_app(monkeypatch, auth_open=False, customers_client=customers)
+    client = app.test_client()
+
+    response = client.get(
+        "/api/billing/dashboard/admin",
+        headers={
+            "Authorization": "Bearer alice-token",
+            "X-Debug-Service-Access": "billing=control",
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.get_json()["error"] == "forbidden"
