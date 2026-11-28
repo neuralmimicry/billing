@@ -449,6 +449,8 @@ def create_app() -> Flask:
     app.extensions["customers_client"] = CustomersClient.from_env()
     from .commerce import register_commerce
     register_commerce(app)
+    from .subscriptions import register_subscriptions
+    register_subscriptions(app)
 
     @app.before_request
     def _before_request() -> Optional[Response]:
