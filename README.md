@@ -187,6 +187,40 @@ The current dashboard implementation does not introduce a new durable store beca
 - identity-linked relational truth already lives in Customers/Postgres
 - dashboard exports are generated client-side rather than persisted inside Billing pods
 
+## Subscriptions and entitlements
+
+Billing records plan subscriptions for hosted services (the hosted AARNN
+brains first) and answers what each customer is entitled to. Hosted services
+enforce the limits; they never decide them.
+
+- Plans are configuration: `BILLING_PLANS_JSON`, a list of
+  `{id, service, name, amount_minor, currency: "GBP", interval: "month"|"year",
+  limits: {max_networks, max_neurons_per_network, max_running_networks,
+  max_devices}, description?, features?}`. A zero limit allows nothing.
+- `GET /api/billing/plans[?service=aarnn]` (public) lists the plans and whether
+  subscribing is available.
+- `POST /api/billing/subscriptions` (`billing:use`) with `{plan_id,
+  idempotency_key, accept_terms: true, policy_version}` subscribes. A customer
+  holds at most one live subscription per service (a partial unique index
+  enforces it across workers). `GET /api/billing/subscriptions[/<id>]` lists
+  them; `POST /api/billing/subscriptions/<id>/cancel` with
+  `{at_period_end?: bool}` cancels. Every change is an append-only row in
+  `billing_subscription_events`.
+- `GET /api/internal/entitlements/<user>?service=aarnn` (app token) returns
+  `{active, plan_id, subscription_id, status, current_period_end, limits}`;
+  without a live subscription `active` is false and every limit is zero.
+- `GET /api/billing/admin/subscriptions` (`billing:control`) lists all.
+
+Payment: the only provider built is `sandbox`, which activates a subscription
+without charging anything. It needs both `BILLING_SUBSCRIPTION_PROVIDER=sandbox`
+and `BILLING_SANDBOX_MODE=1`, and it switches itself off when Cardstream
+credentials are configured, so it cannot give away a production plan. With no
+provider, subscribing returns 503 `subscriptions_unavailable`. Recurring card
+payment (provider, mandate model, renewals and dunning) is an open decision.
+Terms come from `BILLING_SUBSCRIPTION_TERMS_URL` and
+`BILLING_SUBSCRIPTION_POLICY_VERSION`, falling back to `BILLING_TERMS_URL` and
+`BILLING_POLICY_VERSION`.
+
 ## Configuration
 
 Core runtime variables:

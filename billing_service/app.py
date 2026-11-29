@@ -271,7 +271,9 @@ def _normalize_identity(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str,
             **payload,
             "identity_type": identity_type,
         },
-        debug_value=request.headers.get("X-Debug-Service-Access"),
+        # The debug override exists for auth-open development only. Honouring it
+        # behind Customers let any signed-in user claim billing:control.
+        debug_value=request.headers.get("X-Debug-Service-Access") if _settings().auth_open else None,
     )
     billing_access = str((service_access.get("billing") or {}).get("access_level") or "").strip().lower() or "none"
     return {
@@ -447,6 +449,8 @@ def create_app() -> Flask:
     app.extensions["customers_client"] = CustomersClient.from_env()
     from .commerce import register_commerce
     register_commerce(app)
+    from .subscriptions import register_subscriptions
+    register_subscriptions(app)
 
     @app.before_request
     def _before_request() -> Optional[Response]:
