@@ -21,9 +21,23 @@ from .config import Settings
 from .customers_client import CustomersClient, CustomersClientError
 from .dashboard_analytics import build_admin_dashboard, build_customer_dashboard, extract_observed_accounts
 from .infrastructure_budgets import BudgetError, create_budget, create_hold, disable_budget, get_hold, list_budget_events, list_budgets, reconcile_hold
-from .nmchain_client import NmChainClient, NmChainError
+from .nmchain_client import (
+    FEATURE_ATOMIC_TRANSFER,
+    LedgerConflictError,
+    NmChainClient,
+    NmChainError,
+    verified_entry,
+)
 
 logger = logging.getLogger(__name__)
+
+# Ledger request-id namespaces that Billing mints itself. Browser-supplied
+# idempotency keys are always rewritten into ``browser:<user>:`` or
+# ``transfer:<user>:``, and internal callers may not send ids in these
+# namespaces, so no caller can pre-claim the id of another operation
+# (IDPAY-G01).
+BILLING_REQUEST_ID_PREFIXES = ("browser:", "transfer:", "billing-", "cardstream-")
+MAX_CLIENT_REQUEST_ID_LENGTH = 128
 
 
 def _settings() -> Settings:
@@ -87,6 +101,19 @@ def _trusted_internal_service_keys() -> set[str]:
 
 
 def _match_service_account_actor() -> Optional[str]:
+    """Return the internal actor for a Customers service-account token.
+
+    A service account is an internal actor only when Customers marks it with
+    the explicit ``internal_service: true`` claim (set only by admins or the
+    operator bootstrap) **and** its ``service_key`` names one of Billing's
+    app tokens. The name alone is not trust: a delegated group manager could
+    create a service account called ``billing`` (IDPAY-G03).
+
+    Customers releases that predate the claim do not send the field at all;
+    only then does the name match still apply, so a rolling upgrade keeps
+    existing internal callers working. Once Customers sends the field,
+    anything but ``true`` is refused.
+    """
     identity = _identity_from_request()
     if not isinstance(identity, dict):
         return None
@@ -94,6 +121,15 @@ def _match_service_account_actor() -> Optional[str]:
         return None
     service_key = str(identity.get("service_key") or "").strip()
     if not service_key or service_key not in _trusted_internal_service_keys():
+        return None
+    if "internal_service" not in identity or identity.get("internal_service") is None:
+        logger.warning(
+            "Customers did not send internal_service for service account %s; "
+            "trusting it by service_key until Customers is upgraded",
+            identity.get("service_account_id") or identity.get("user"),
+        )
+        return service_key
+    if identity.get("internal_service") is not True:
         return None
     return service_key
 
@@ -176,6 +212,36 @@ def _verify_password(username: str, password: str) -> bool:
         return _settings().auth_open
     payload = client.verify_credentials(username, password)
     return bool(payload.get("authenticated"))
+
+
+def _client_request_id(payload: Dict[str, Any], *keys: str) -> Optional[str]:
+    """The caller's idempotency key, or None. Raises ValueError if too long."""
+    for key in keys:
+        value = str(payload.get(key) or "").strip()
+        if value:
+            if len(value) > MAX_CLIENT_REQUEST_ID_LENGTH:
+                raise ValueError("invalid_request_id")
+            return value
+    return None
+
+
+def _browser_request_id(user: str, operation: str, client_value: Optional[str]) -> str:
+    """Bind a browser idempotency key to its user and operation.
+
+    Browser requests never reach nmchain with a caller-chosen id. A retry
+    with the same key maps to the same id, so idempotency still holds, but
+    the id can never equal a job, refund, sale or transfer id.
+    """
+    return f"browser:{user}:{operation}:{client_value or uuid.uuid4().hex}"
+
+
+def _ledger_conflict_response() -> Response:
+    return jsonify(
+        {
+            "error": "request_id_conflict",
+            "details": "This request ID was already used for a different operation.",
+        }
+    ), 409
 
 
 def _parse_token_amount(value: Any) -> int:
@@ -439,6 +505,162 @@ def _admin_dashboard_payload() -> Dict[str, Any]:
         btc_rate=settings.btc_rate,
         anomaly_config=settings.anomaly_config(),
     )
+
+
+def _execute_transfer(
+    chain: NmChainClient,
+    user: str,
+    target_user: str,
+    tokens: int,
+    transfer_id: str,
+    meta: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Move ``tokens`` from ``user`` to ``target_user`` exactly once.
+
+    When nmchain advertises ``atomic_transfer_v1`` both legs are sealed in
+    one ledger transaction, so the recipient is always credited when the
+    sender is debited (IDPAY-G04). Older nmchain releases get two legs with
+    distinct ids (``<id>:out``, ``<id>:in``); the credit is verified, and the
+    debit is reversed if the credit is missing.
+
+    Returns the transfer outcome, or ``{"error": ..., "status": ...}`` for a
+    refusal the caller should pass on. Raises :class:`NmChainError` for
+    ledger outages and conflicts.
+    """
+    if FEATURE_ATOMIC_TRANSFER in chain.features():
+        try:
+            result = chain.transfer_tokens(
+                from_scope="user",
+                from_account_id=user,
+                to_scope="user",
+                to_account_id=target_user,
+                tokens=tokens,
+                request_id=transfer_id,
+                meta=meta,
+            )
+        except NmChainError as exc:
+            if exc.code == "insufficient_tokens":
+                return {
+                    "error": "insufficient_tokens",
+                    "details": "Not enough available tokens to transfer.",
+                    "requested": tokens,
+                    "status": 409,
+                }
+            raise
+        sender_entry = verified_entry(result, scope="user", account_id=user, entry_types={"transfer_out"})
+        recipient_entry = verified_entry(
+            {"entry": result.get("counterparty_entry"), "duplicate": result.get("duplicate")},
+            scope="user",
+            account_id=target_user,
+            entry_types={"transfer_in"},
+        )
+        sent = abs(int(sender_entry.get("delta") or 0))
+        received = int(recipient_entry.get("delta") or 0)
+        if sent != tokens or received != tokens:
+            raise LedgerConflictError("atomic transfer legs do not match the request")
+        sender_meta = sender_entry.get("meta") if isinstance(sender_entry.get("meta"), dict) else {}
+        return {
+            "atomic": True,
+            "tokens": tokens,
+            "paid_tokens": int(sender_meta.get("paid_used") or 0),
+            "free_tokens": int(sender_meta.get("free_used") or 0),
+            "sender_entry": sender_entry,
+            "recipient_entry": recipient_entry,
+        }
+
+    sender_result = chain.apply_token(
+        "user",
+        user,
+        entry_type="transfer_out",
+        delta=-tokens,
+        request_id=f"{transfer_id}:out",
+        meta=meta,
+    )
+    sender_entry = verified_entry(sender_result, scope="user", account_id=user, entry_types={"transfer_out"})
+    sender_entry_meta = sender_entry.get("meta") if isinstance(sender_entry.get("meta"), dict) else {}
+    shortfall = int(sender_entry.get("shortfall") or sender_entry_meta.get("shortfall") or 0)
+    used_total = abs(int(sender_entry.get("delta") or 0))
+    if shortfall > 0 or used_total < tokens:
+        return {
+            "error": "insufficient_tokens",
+            "details": "Not enough available tokens to transfer.",
+            "requested": tokens,
+            "used": used_total,
+            "shortfall": max(shortfall, tokens - used_total),
+            "status": 409,
+        }
+    paid_tokens = int(sender_entry_meta.get("paid_used") or 0)
+    free_tokens = int(sender_entry_meta.get("free_used") or 0)
+    recipient_meta = {**meta, "tokens": used_total, "paid_tokens": paid_tokens, "free_tokens": free_tokens}
+    failure: Optional[NmChainError] = None
+    recipient_entry: Dict[str, Any] = {}
+    # The credit has its own id, so repeating it after a lost response is
+    # safe: nmchain replays the committed entry instead of crediting twice.
+    # Only a refusal or a second failure leads to the rollback below.
+    for _attempt in range(2):
+        try:
+            recipient_result = chain.apply_token(
+                "user",
+                target_user,
+                entry_type="transfer_in",
+                delta=used_total,
+                request_id=f"{transfer_id}:in",
+                meta=recipient_meta,
+            )
+            recipient_entry = verified_entry(recipient_result, scope="user", account_id=target_user, entry_types={"transfer_in"})
+            if int(recipient_entry.get("delta") or 0) != used_total:
+                raise LedgerConflictError("recipient credit does not match the debit")
+            failure = None
+            break
+        except NmChainError as exc:
+            failure = exc
+            if exc.status is not None and exc.status < 500:
+                break
+    if failure is None:
+        return {
+            "atomic": False,
+            "tokens": used_total,
+            "paid_tokens": paid_tokens,
+            "free_tokens": free_tokens,
+            "sender_entry": sender_entry,
+            "recipient_entry": recipient_entry,
+        }
+
+    logger.error("transfer credit failed for %s -> %s (%s), attempting rollback: %s", user, target_user, transfer_id, failure)
+    rollback_meta = {
+        "tokens": used_total,
+        "source": "billing_transfer_rollback",
+        "transfer_id": transfer_id,
+        "from_user": target_user,
+        "to_user": user,
+        "note": "automatic rollback",
+        "paid_tokens": paid_tokens,
+        "free_tokens": free_tokens,
+    }
+    try:
+        rollback = chain.apply_token(
+            "user",
+            user,
+            entry_type="transfer_in",
+            delta=used_total,
+            request_id=f"{transfer_id}:rollback",
+            meta=rollback_meta,
+        )
+        verified_entry(rollback, scope="user", account_id=user, entry_types={"transfer_in"})
+    except NmChainError as rollback_exc:
+        logger.error("transfer rollback failed for %s: %s", transfer_id, rollback_exc)
+        return {
+            "error": "transfer_credit_failed",
+            "details": "Recipient credit failed and the sender balance could not be restored automatically.",
+            "transfer_id": transfer_id,
+            "status": 503,
+        }
+    return {
+        "error": "transfer_credit_failed",
+        "details": "Recipient credit failed and the sender balance was restored.",
+        "transfer_id": transfer_id,
+        "status": 503,
+    }
 
 
 def create_app() -> Flask:
@@ -751,9 +973,15 @@ def create_app() -> Flask:
                 return jsonify({"error": "target_not_found", "details": "Recipient user does not exist."}), 404
             target_user = str(target_identity.get("user") or target_user).strip() or target_user
             note = str(payload.get("note") or payload.get("reason") or "").strip() or None
-            transfer_id = str(payload.get("transfer_id") or "").strip() or f"billing-transfer:{user}:{target_user}:{uuid.uuid4().hex}"
+            try:
+                client_transfer_id = _client_request_id(payload, "transfer_id")
+            except ValueError:
+                return jsonify({"error": "invalid_request_id", "details": f"Transfer IDs are at most {MAX_CLIENT_REQUEST_ID_LENGTH} characters."}), 400
+            # Bound to the sender, so a caller-chosen id can never collide
+            # with another user's transfer or any other ledger operation.
+            transfer_id = f"transfer:{user}:{client_transfer_id or uuid.uuid4().hex}"
             transfer_source = payload.get("source") or "portal"
-            sender_meta = {
+            transfer_meta = {
                 "tokens": tokens,
                 "source": transfer_source,
                 "transfer_id": transfer_id,
@@ -762,94 +990,22 @@ def create_app() -> Flask:
                 "note": note,
             }
             try:
-                sender_result = chain.apply_token(
-                    "user",
-                    user,
-                    entry_type="transfer_out",
-                    delta=-tokens,
-                    request_id=transfer_id,
-                    meta=sender_meta,
-                )
+                outcome = _execute_transfer(chain, user, target_user, tokens, transfer_id, transfer_meta)
+            except LedgerConflictError:
+                return _ledger_conflict_response()
             except NmChainError as exc:
-                logger.warning("transfer debit failed: %s", exc)
+                if exc.code == "request_id_conflict":
+                    return _ledger_conflict_response()
+                logger.warning("transfer failed for %s: %s", transfer_id, exc)
                 return jsonify({"error": str(exc)}), 503
-            sender_entry = sender_result.get("entry") if isinstance(sender_result.get("entry"), dict) else {}
-            sender_entry_meta = sender_entry.get("meta") if isinstance(sender_entry.get("meta"), dict) else {}
-            shortfall = int(sender_entry.get("shortfall") or sender_entry_meta.get("shortfall") or 0)
-            used_total = abs(int(sender_entry.get("delta") or 0))
-            if shortfall > 0 or used_total < tokens:
-                return jsonify(
-                    {
-                        "error": "insufficient_tokens",
-                        "details": "Not enough available tokens to transfer.",
-                        "requested": tokens,
-                        "used": used_total,
-                        "shortfall": max(shortfall, tokens - used_total),
-                        **_user_snapshot(user),
-                    }
-                ), 409
-
-            paid_tokens = int(sender_entry_meta.get("paid_used") or 0)
-            free_tokens = int(sender_entry_meta.get("free_used") or 0)
-            recipient_meta = {
-                "tokens": used_total,
-                "source": transfer_source,
-                "transfer_id": transfer_id,
-                "from_user": user,
-                "to_user": target_user,
-                "note": note,
-                "paid_tokens": paid_tokens,
-                "free_tokens": free_tokens,
-            }
-            try:
-                recipient_result = chain.apply_token(
-                    "user",
-                    target_user,
-                    entry_type="transfer_in",
-                    delta=used_total,
-                    request_id=transfer_id,
-                    meta=recipient_meta,
-                )
-            except NmChainError as exc:
-                logger.error("transfer credit failed for %s -> %s (%s), attempting rollback", user, target_user, transfer_id)
-                rollback_meta = {
-                    "tokens": used_total,
-                    "source": "billing_transfer_rollback",
-                    "transfer_id": transfer_id,
-                    "from_user": target_user,
-                    "to_user": user,
-                    "note": "automatic rollback",
-                    "paid_tokens": paid_tokens,
-                    "free_tokens": free_tokens,
-                }
-                try:
-                    chain.apply_token(
-                        "user",
-                        user,
-                        entry_type="transfer_in",
-                        delta=used_total,
-                        request_id=f"{transfer_id}:rollback",
-                        meta=rollback_meta,
-                    )
-                except NmChainError as rollback_exc:
-                    logger.error("transfer rollback failed for %s: %s", transfer_id, rollback_exc)
-                    return jsonify(
-                        {
-                            "error": "transfer_credit_failed",
-                            "details": "Recipient credit failed and the sender balance could not be restored automatically.",
-                            "transfer_id": transfer_id,
-                        }
-                    ), 503
-                logger.warning("transfer credit failed and was rolled back: %s", exc)
-                return jsonify(
-                    {
-                        "error": "transfer_credit_failed",
-                        "details": "Recipient credit failed and the sender balance was restored.",
-                        "transfer_id": transfer_id,
-                        **_user_snapshot(user),
-                    }
-                ), 503
-
+            if outcome.get("error"):
+                status = int(outcome.pop("status"))
+                if outcome["error"] == "insufficient_tokens":
+                    outcome.update(_user_snapshot(user))
+                return jsonify(outcome), status
+            paid_tokens = int(outcome["paid_tokens"])
+            free_tokens = int(outcome["free_tokens"])
+            used_total = int(outcome["tokens"])
             return jsonify(
                 {
                     "message": f"Transferred {used_total} tokens to {target_user}.",
@@ -861,14 +1017,15 @@ def create_app() -> Flask:
                         "paid_tokens": paid_tokens,
                         "free_tokens": free_tokens,
                         "note": note,
+                        "atomic": bool(outcome.get("atomic")),
                     },
                     "recipient": {
                         "user": target_user,
                         "identity": target_identity,
                         "snapshot": _user_snapshot(target_user),
-                        "entry": recipient_result.get("entry"),
+                        "entry": outcome.get("recipient_entry"),
                     },
-                    "entry": sender_entry,
+                    "entry": outcome.get("sender_entry"),
                     **_user_snapshot(user),
                 }
             )
@@ -884,13 +1041,19 @@ def create_app() -> Flask:
                 "operation": payload.get("operation"),
                 "workspace_id": payload.get("workspace_id"),
             }
-            request_id = str(payload.get("request_id") or payload.get("operation_id") or "").strip() or f"billing-debit:{user}:{uuid.uuid4().hex}"
+            try:
+                client_request_id = _client_request_id(payload, "request_id", "operation_id")
+            except ValueError:
+                return jsonify({"error": "invalid_request_id", "details": f"Request IDs are at most {MAX_CLIENT_REQUEST_ID_LENGTH} characters."}), 400
+            request_id = _browser_request_id(user, "debit", client_request_id)
             try:
                 result = chain.apply_token("user", user, entry_type="debit", delta=-tokens, request_id=request_id, meta=meta)
+                entry = verified_entry(result, scope="user", account_id=user, entry_types={"debit"})
             except NmChainError as exc:
+                if exc.is_conflict:
+                    return _ledger_conflict_response()
                 logger.warning("debit failed: %s", exc)
                 return jsonify({"error": str(exc)}), 503
-            entry = result.get("entry") if isinstance(result.get("entry"), dict) else {}
             shortfall = int(entry.get("shortfall") or 0)
             used_total = abs(int(entry.get("delta") or 0))
             if shortfall > 0 or used_total < tokens:
@@ -1023,9 +1186,16 @@ def create_app() -> Flask:
             return jsonify({"error": "invalid_delta"}), 400
         meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
         request_id = str(payload.get("request_id") or "").strip() or None
+        if request_id and request_id.startswith(BILLING_REQUEST_ID_PREFIXES):
+            # These namespaces belong to Billing's own browser, transfer,
+            # grant and card-settlement operations (IDPAY-G01).
+            return jsonify({"error": "reserved_request_id", "details": "This request ID namespace is reserved for Billing."}), 400
         try:
             result = _require_chain().apply_token(scope, account_id, entry_type=entry_type, delta=delta, request_id=request_id, meta=meta)
+            verified_entry(result, scope=scope, account_id=account_id, entry_types={entry_type})
         except NmChainError as exc:
+            if exc.is_conflict:
+                return _ledger_conflict_response()
             logger.warning("internal token event failed: %s", exc)
             return jsonify({"error": str(exc)}), 503
         return jsonify(result)
@@ -1041,6 +1211,9 @@ def create_app() -> Flask:
             tokens = 0
         if not user_id or tokens <= 0:
             return jsonify({"error": "user_id_and_positive_tokens_required"}), 400
+        request_id = str(payload.get("request_id") or "").strip() or None
+        if request_id and request_id.startswith(BILLING_REQUEST_ID_PREFIXES):
+            return jsonify({"error": "reserved_request_id", "details": "This request ID namespace is reserved for Billing."}), 400
         try:
             result = _require_chain().capture_payment(
                 user_id,
@@ -1050,10 +1223,13 @@ def create_app() -> Flask:
                 provider=str(payload.get("provider") or "").strip() or None,
                 payment_id=str(payload.get("payment_id") or "").strip() or None,
                 checkout_flow=str(payload.get("checkout_flow") or "").strip() or None,
-                request_id=str(payload.get("request_id") or "").strip() or None,
+                request_id=request_id,
                 meta=payload.get("meta") if isinstance(payload.get("meta"), dict) else {},
             )
+            verified_entry(result, scope="user", account_id=user_id, entry_types={"topup"}, allow_adjust=False)
         except NmChainError as exc:
+            if exc.is_conflict:
+                return _ledger_conflict_response()
             logger.warning("internal payment failed: %s", exc)
             return jsonify({"error": str(exc)}), 503
         return jsonify(result)
