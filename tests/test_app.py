@@ -2,12 +2,33 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from billing_service.access import resolve_identity_service_access
 from billing_service.app import create_app
+from billing_service.nmchain_client import NmChainError
+
+CURRENT_FEATURES = ("atomic_cashout_v1", "idempotent_entry_v1", "request_conflict_v1", "atomic_transfer_v1")
+LEGACY_FEATURES = ("atomic_cashout_v1", "idempotent_entry_v1")
 
 
 class FakeChain:
-    def __init__(self):
+    """In-memory nmchain with its request-id semantics.
+
+    ``conflict_mode="reject"`` follows nmchain with ``request_conflict_v1``:
+    a repeat of the same operation replays the original result, and a
+    different operation under the same id is a 409. ``conflict_mode=
+    "swallow"`` follows older releases, which keyed on the id alone and
+    answered any repeat with ``duplicate: true`` and the entry the id
+    created on that account (or none). ``features`` controls what
+    ``/health`` advertises, including ``atomic_transfer_v1``.
+    """
+
+    def __init__(self, *, features=CURRENT_FEATURES, conflict_mode="reject"):
+        self.features_list = list(features)
+        self.conflict_mode = conflict_mode
+        self._requests = {}
+        self.transfer_calls = []
         now = datetime.now(timezone.utc)
         self._snapshots = {
             ("user", "alice"): {
@@ -330,7 +351,73 @@ class FakeChain:
     def list_blocks(self, limit=20):
         return {"blocks": list(self._blocks)[-limit:]}
 
+    def health(self):
+        return {"ok": True, "features": list(self.features_list)}
+
+    def features(self):
+        return frozenset(self.features_list)
+
+    def _deduplicated(self, request_id, fingerprint, account, apply):
+        if not request_id:
+            return apply()
+        if request_id in self._requests:
+            recorded, recorded_account, result = self._requests[request_id]
+            if self.conflict_mode == "reject":
+                if recorded != fingerprint:
+                    raise NmChainError("request_id_conflict", status=409, code="request_id_conflict")
+                return {**result, "duplicate": True}
+            if recorded_account == account:
+                return {**result, "duplicate": True}
+            return {"duplicate": True, "entry": None, "snapshot": dict(self._snapshots.get(account) or {})}
+        result = apply()
+        self._requests[request_id] = (fingerprint, account, result)
+        return result
+
     def apply_token(self, scope, account_id, *, entry_type, delta, request_id=None, meta=None):
+        return self._deduplicated(
+            request_id,
+            ("token", scope, account_id, entry_type, int(delta)),
+            (scope, account_id),
+            lambda: self._apply_token_unchecked(scope, account_id, entry_type=entry_type, delta=delta, request_id=request_id, meta=meta),
+        )
+
+    def transfer_tokens(self, *, from_scope, from_account_id, to_scope, to_account_id, tokens, request_id, meta=None):
+        if "atomic_transfer_v1" not in self.features_list:
+            raise NmChainError("nmchain returned 404", status=404)
+        self.transfer_calls.append(request_id)
+        meta = dict(meta or {})
+
+        def apply():
+            sender = self._snapshots[(from_scope, from_account_id)]
+            available = max(0, int(sender["paid_balance"]) + int(sender["free_balance"]) - int(sender.get("reserved") or 0))
+            if tokens > available:
+                raise NmChainError("insufficient_tokens", status=409, code="insufficient_tokens")
+            sent = self._apply_token_unchecked(from_scope, from_account_id, entry_type="transfer_out", delta=-tokens, request_id=request_id, meta=meta)
+            used = sent["entry"]["meta"]
+            received = self._apply_token_unchecked(
+                to_scope,
+                to_account_id,
+                entry_type="transfer_in",
+                delta=tokens,
+                request_id=request_id,
+                meta={**meta, "free_tokens": used["free_used"], "paid_tokens": used["paid_used"]},
+            )
+            return {
+                "duplicate": False,
+                "entry": sent["entry"],
+                "snapshot": sent["snapshot"],
+                "counterparty_entry": received["entry"],
+                "counterparty_snapshot": received["snapshot"],
+            }
+
+        return self._deduplicated(
+            request_id,
+            ("transfer", from_scope, from_account_id, to_scope, to_account_id, int(tokens)),
+            (from_scope, from_account_id),
+            apply,
+        )
+
+    def _apply_token_unchecked(self, scope, account_id, *, entry_type, delta, request_id=None, meta=None):
         snapshot = self._snapshots[(scope, account_id)]
         meta = dict(meta or {})
         requested_delta = int(delta or 0)
@@ -451,7 +538,15 @@ class FakeChain:
             "snapshot": dict(snapshot),
         }
 
-    def capture_payment(self, user_id, *, tokens, request_id=None, meta=None, **_kwargs):
+    def capture_payment(self, user_id, *, tokens, request_id=None, meta=None, **kwargs):
+        return self._deduplicated(
+            request_id,
+            ("payment", "user", user_id, int(tokens), kwargs.get("payment_id")),
+            ("user", user_id),
+            lambda: self._capture_payment_unchecked(user_id, tokens=tokens, request_id=request_id, meta=meta),
+        )
+
+    def _capture_payment_unchecked(self, user_id, *, tokens, request_id=None, meta=None):
         snapshot = self._snapshots[("user", user_id)]
         tokens = int(tokens)
         snapshot["paid_balance"] = int(snapshot.get("paid_balance") or snapshot.get("balance") or 0) + tokens
@@ -509,14 +604,14 @@ class FakeCustomersClient:
         return self._users.get(username, {"error": "user_not_found"})
 
 
-def _build_app(monkeypatch, *, auth_open=True, customers_client=None):
+def _build_app(monkeypatch, *, auth_open=True, customers_client=None, chain=None):
     monkeypatch.setenv("BILLING_APP_TOKENS", "refiner=test-refiner-token")
     monkeypatch.setenv("BILLING_AUTH_OPEN", "1" if auth_open else "0")
     monkeypatch.setenv("BILLING_REQUIRE_CUSTOMERS", "0")
     monkeypatch.setenv("BILLING_CHAIN_API_BASE", "http://nmchain.test")
     monkeypatch.setenv("BILLING_CHAIN_API_TOKEN", "test-chain-token")
     app = create_app()
-    app.extensions["nm_chain"] = FakeChain()
+    app.extensions["nm_chain"] = chain or FakeChain()
     app.extensions["customers_client"] = customers_client
     return app
 
@@ -626,12 +721,19 @@ def test_service_accounts_do_not_receive_default_billing_access():
     assert billing["can_use"] is False
 
 
-def test_user_can_transfer_tokens_to_another_user(monkeypatch):
+@pytest.mark.parametrize(
+    "chain_factory",
+    [
+        pytest.param(lambda: FakeChain(), id="atomic-ledger"),
+        pytest.param(lambda: FakeChain(features=LEGACY_FEATURES, conflict_mode="swallow"), id="legacy-ledger"),
+    ],
+)
+def test_user_can_transfer_tokens_to_another_user(monkeypatch, chain_factory):
     customers_client = FakeCustomersClient(
         users={"alice": {"role": "user"}, "bob": {"role": "user"}},
         passwords={"alice": "correct horse battery staple"},
     )
-    app = _build_app(monkeypatch, customers_client=customers_client)
+    app = _build_app(monkeypatch, customers_client=customers_client, chain=chain_factory())
     client = app.test_client()
 
     response = client.post(

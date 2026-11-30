@@ -25,7 +25,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from .access import can_control_billing, can_use_billing
 from .customers_client import CustomersClientError
-from .nmchain_client import NmChainError
+from .nmchain_client import LedgerConflictError, NmChainError, verified_entry
 
 metadata = MetaData()
 orders = Table(
@@ -317,9 +317,18 @@ def payment_callback():
         customers = _customers()
         if customers is None or customers.payment_details_changed(row["user_id"], f"cardstream-sale:{row['id']}").get("status") != "ok":
             raise CommerceError("auth_unavailable", "Payment details could not be recorded safely.", 503)
-        _require_chain().capture_payment(row["user_id"], tokens=row["tokens"], amount_minor=row["amount_minor"],
+        captured = _require_chain().capture_payment(row["user_id"], tokens=row["tokens"], amount_minor=row["amount_minor"],
             currency=row["currency"], provider="cardstream", payment_id=fields["xref"], checkout_flow="hosted",
             request_id=f"cardstream-sale:{row['id']}", meta={"order_id": row["id"], "source": "verified_callback"})
+        # A replayed id must be this sale's own top-up. Anything else means
+        # another operation holds the id; never mark the order paid on it.
+        try:
+            credited = verified_entry(captured, scope="user", account_id=row["user_id"], entry_types={"topup"}, allow_adjust=False)
+            if "delta" in credited and int(credited.get("delta") or 0) != int(row["tokens"]):
+                raise LedgerConflictError("sale credit does not match the order")
+        except LedgerConflictError:
+            current_app.logger.error("Ledger id for order %s is held by a different operation", row["id"])
+            raise CommerceError("ledger_conflict", "The payment needs reconciliation before tokens can be credited.", 503)
         conn.execute(update(orders).where(orders.c.id == row["id"]).values(status="paid", updated_at=now()))
     return jsonify(status="ok")
 
@@ -455,9 +464,15 @@ def issue_refund(identity, refund_id):
         result = _require_chain().apply_token("user", refund["user_id"], entry_type="cashout", delta=-order["tokens"],
                     request_id=f"cardstream-refund-debit:{refund_id}",
                     meta={"require_full_amount": True, "order_id": order["id"], "refund_id": refund_id, "source": "card_refund"})
-        entry = result.get("entry") or {}
         # Older ledgers cannot safely support automatic refunds. Missing original
         # retry outcomes or partial debits must be reconciled by an operator.
+        # The clawback must be this refund's own cashout of paid tokens: a
+        # debit (for example of free tokens) that reused the id would leave
+        # the paid tokens spendable after the card refund (IDPAY-G01).
+        try:
+            entry = verified_entry(result, scope="user", account_id=refund["user_id"], entry_types={"cashout"})
+        except LedgerConflictError:
+            entry = {}
         complete = entry.get("delta") == -order["tokens"] and not entry.get("shortfall")
         with _engine().begin() as conn:
             conn.execute(update(refunds).where(refunds.c.id == refund_id, refunds.c.status == "debit_pending").values(
