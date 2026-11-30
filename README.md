@@ -95,12 +95,42 @@ Important behaviour preserved from the embedded implementation:
 - free grants are tracked separately from paid balances
 - public token routes remain backward compatible for the website and Refiner UI
 
+### Ledger request ids
+
+Every ledger write carries a `request_id`, which nmchain uses for idempotency. Billing owns these id namespaces:
+
+| Namespace | Minted for |
+|---|---|
+| `browser:<user>:debit:<key>` | `POST /api/tokens` `action=debit`. `<key>` is the caller's `request_id`/`operation_id` (at most 128 characters), or a random id. |
+| `transfer:<user>:<key>` | `POST /api/tokens` `action=transfer`. `<key>` is the caller's `transfer_id`, or a random id. |
+| `billing-grant:...` | admin grants |
+| `cardstream-sale:...`, `cardstream-refund-debit:...`, `cardstream-refund-restore:...` | card settlement |
+
+- **Browser ids are never forwarded raw.** A browser-chosen id is always rewritten into the caller's own namespace. A retry with the same key is still idempotent, but the id can never match a Refiner job id (`job-debit:...`), a refund clawback or a sale (IDPAY-G01).
+- **Internal namespaces are protected.** Internal callers (`/api/internal/accounts/.../events`, `/api/internal/payments`) keep sending their own ids, such as Refiner's `job-reserve`, `job-release` and `job-debit`. They get `400 reserved_request_id` for any id in a Billing namespace.
+- **Every ledger response is verified.** It must name this account and the expected entry type. A reused id answered with another operation's entry, or with none, is refused as `409 request_id_conflict`, never reported as success. nmchain releases with `request_conflict_v1` return that 409 themselves; for older releases Billing detects it from the response.
+
+### Transfers
+
+`action=transfer` uses nmchain's atomic `POST /api/events/transfer` when `/health` advertises `atomic_transfer_v1`. The sender's debit and the recipient's credit then commit in one ledger transaction; a shortfall writes nothing and returns `409 insufficient_tokens`.
+
+Against an older nmchain, Billing falls back to two legs with distinct ids (`<transfer>:out`, `<transfer>:in`):
+- it verifies the credit, retrying once after a lost response;
+- it reverses the debit (`<transfer>:rollback`) if the credit is refused.
+
+Before this change both legs shared one id. nmchain then deduplicated the credit away, so recipients were never paid (IDPAY-G04). The response's `transfer.atomic` reports which path was used.
+
+Ledger entries written before this release are unchanged. A one-off audit is recommended: look for `transfer_out` entries without a matching `transfer_in`, and for job or refund ids first used by a browser debit.
+
 ## Authentication and authorisation
 
 Billing uses two modes of identity verification:
 
 - browser/user routes call Customers `/api/session`
-- protected internal mutation routes require either a Billing app token or a trusted Customers-issued service-account token whose `service_key` matches the internal allow-list
+- protected internal mutation routes require either a Billing app token or a trusted Customers-issued service-account token
+  - The token's `service_key` must match the internal allow-list (the `BILLING_APP_TOKENS` names).
+  - Customers must also mark the account with the explicit claim `internal_service: true`. Only admins or the operator bootstrap can set that claim. The name alone is not trust, because a delegated group manager could otherwise create a service account called `billing` or `refiner` (IDPAY-G03).
+  - A Customers release that does not send `internal_service` yet is still trusted by name, so a rolling upgrade keeps working. Once Customers sends the field, any value other than `true` is refused.
 
 Password-protected actions such as top-up confirmation, grants, and cashouts use Customers `/api/internal/credentials/verify` so password truth stays in the identity service.
 
@@ -320,6 +350,12 @@ Deployment defaults assume:
 - infrastructure budget routes accept only the internal `conductor` token for holds and `continuum` token for provider-cost reconciliation; these must be added through the existing secret-management path before integration
 - Customers reachable at `http://customers.customers.svc.cluster.local:5010`
 - nmchain reachable at `http://nmchain.nmchain.svc.cluster.local:9080`
+
+## Upgrade order (IDPAY-G01, G03, G04)
+
+1. **Deploy Customers first** (customers PR "identity trust and sessions"). Then check that Refiner's, Conductor's and the other internal service-account tokens report `internal_service: true` on Customers `/api/session`. If an internal caller authenticates with a service account an admin created by hand, recreate or flag it as internal, or it will lose access once Customers sends the claim.
+2. **Then deploy nmchain and Billing**, in either order. Billing feature-detects `atomic_transfer_v1` and `request_conflict_v1`. No configuration change is needed in Billing.
+3. Refiner's internal job ids are unchanged. A Refiner job debit that now collides with an earlier operation gets a 409 instead of a silent duplicate. Refiner currently logs that and falls back to its local ledger, so watch the Refiner logs for `billing token event failed`.
 
 ## Interoperability contract
 
