@@ -4,16 +4,106 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Dict, Optional
+import threading
+import time
+from typing import Any, Dict, FrozenSet, Iterable, Optional
 from urllib.parse import quote
 
 import requests
 
 logger = logging.getLogger(__name__)
 
+# How long a /health feature list is trusted before it is fetched again.
+FEATURE_CACHE_SECONDS = 60.0
+
+# nmchain features Billing relies on when present.
+FEATURE_ATOMIC_TRANSFER = "atomic_transfer_v1"
+FEATURE_REQUEST_CONFLICT = "request_conflict_v1"
+
+_SCOPE_ALIASES = {"users": "user", "personal": "user", "teams": "team", "service": "system"}
+
 
 class NmChainError(RuntimeError):
-    """Raised when the nmchain service cannot satisfy a request."""
+    """Raised when the nmchain service cannot satisfy a request.
+
+    ``status`` is the HTTP status nmchain answered with (``None`` when the
+    request never got a response) and ``code`` its ``error`` field, for
+    example ``request_id_conflict`` or ``insufficient_tokens``. ``str(exc)``
+    stays the human-readable message, as before.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: Optional[int] = None,
+        code: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.payload = dict(payload or {})
+
+    @property
+    def is_conflict(self) -> bool:
+        """True for a business-rule refusal (HTTP 409), not an outage."""
+        return self.status == 409
+
+
+class LedgerConflictError(NmChainError):
+    """A ledger response does not belong to the operation that was sent.
+
+    nmchain releases before ``request_conflict_v1`` answer a reused request
+    id with ``duplicate: true`` and whatever entry the id first created, or
+    none. Treating that as success let one operation pre-claim another's id
+    (IDPAY-G01), so callers verify the entry with :func:`verified_entry`.
+    """
+
+    def __init__(self, message: str = "request_id_conflict") -> None:
+        super().__init__(message, status=409, code="request_id_conflict")
+
+
+def _normalize_scope(value: Any) -> str:
+    cleaned = str(value or "").strip().lower()
+    return _SCOPE_ALIASES.get(cleaned, cleaned)
+
+
+def verified_entry(
+    result: Dict[str, Any],
+    *,
+    account_id: str,
+    entry_types: Iterable[str],
+    scope: Optional[str] = None,
+    allow_adjust: bool = True,
+) -> Dict[str, Any]:
+    """Return the ledger entry of ``result`` after checking it is ours.
+
+    The entry must be on ``scope``/``account_id`` and have one of
+    ``entry_types``. ``adjust`` is accepted unless ``allow_adjust`` is false,
+    because nmchain records a zero-effect mutation, such as a blocked debit,
+    as ``adjust``; credits that must have moved tokens pass ``False``. A
+    duplicate without an entry is a conflict. Raises
+    :class:`LedgerConflictError` otherwise.
+    """
+    entry = result.get("entry") if isinstance(result, dict) else None
+    if not isinstance(entry, dict):
+        if isinstance(result, dict) and result.get("duplicate"):
+            raise LedgerConflictError("duplicate ledger response without an entry")
+        return {}
+    entry_account = str(entry.get("account_id") or "").strip()
+    if entry_account and entry_account != str(account_id or "").strip():
+        raise LedgerConflictError("ledger entry belongs to another account")
+    entry_scope = _normalize_scope(entry.get("account_scope") or entry.get("scope"))
+    if scope and entry_scope and entry_scope in {"user", "team", "system"} and entry_scope != _normalize_scope(scope):
+        raise LedgerConflictError("ledger entry belongs to another account scope")
+    entry_type = str(entry.get("type") or entry.get("entry_type") or "").strip().lower()
+    allowed = {str(item).strip().lower() for item in entry_types}
+    if allow_adjust:
+        allowed.add("adjust")
+    if entry_type and entry_type not in allowed:
+        raise LedgerConflictError("ledger entry has an unexpected type")
+    return entry
 
 
 class NmChainClient:
@@ -30,6 +120,9 @@ class NmChainClient:
         self.api_token = (api_token or "").strip() or None
         self.timeout = max(1.0, float(timeout))
         self._session = requests.Session()
+        self._features: Optional[FrozenSet[str]] = None
+        self._features_at = 0.0
+        self._features_lock = threading.Lock()
 
     @classmethod
     def from_env(cls) -> Optional["NmChainClient"]:
@@ -54,6 +147,28 @@ class NmChainClient:
 
     def health(self) -> Dict[str, Any]:
         return self._request("GET", "/health", require_auth=False)
+
+    def features(self) -> FrozenSet[str]:
+        """The ``features`` nmchain advertises on ``/health``, cached briefly.
+
+        A failed lookup is not cached and yields the last known set (or an
+        empty one), so callers fall back to behaviour every release supports.
+        """
+        now = time.monotonic()
+        with self._features_lock:
+            if self._features is not None and now - self._features_at < FEATURE_CACHE_SECONDS:
+                return self._features
+        try:
+            payload = self.health()
+        except NmChainError as exc:
+            logger.warning("nmchain feature lookup failed: %s", exc)
+            return self._features or frozenset()
+        raw = payload.get("features") if isinstance(payload, dict) else None
+        features = frozenset(str(item) for item in raw) if isinstance(raw, list) else frozenset()
+        with self._features_lock:
+            self._features = features
+            self._features_at = now
+        return features
 
     def chain_status(self) -> Dict[str, Any]:
         return self._request("GET", "/api/chain")
@@ -164,6 +279,38 @@ class NmChainClient:
             },
         )
 
+    def transfer_tokens(
+        self,
+        *,
+        from_scope: str,
+        from_account_id: str,
+        to_scope: str,
+        to_account_id: str,
+        tokens: int,
+        request_id: str,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Move tokens between two accounts in one ledger transaction.
+
+        Needs the ``atomic_transfer_v1`` feature. A shortfall raises
+        :class:`NmChainError` with ``code == "insufficient_tokens"`` and
+        writes nothing. The response carries ``entry`` (sender) and
+        ``counterparty_entry`` (recipient).
+        """
+        return self._request(
+            "POST",
+            "/api/events/transfer",
+            json_body={
+                "request_id": request_id,
+                "from_scope": from_scope,
+                "from_account_id": from_account_id,
+                "to_scope": to_scope,
+                "to_account_id": to_account_id,
+                "tokens": int(tokens),
+                "meta": meta or {},
+            },
+        )
+
     def account_snapshot(self, scope: str, account_id: str) -> Dict[str, Any]:
         return self._request(
             "GET",
@@ -213,9 +360,16 @@ class NmChainClient:
 
         if not response.ok:
             message = None
+            code = None
             if isinstance(payload, dict):
                 message = payload.get("error") or payload.get("message")
-            raise NmChainError(str(message or f"nmchain returned {response.status_code}"))
+                code = str(payload.get("error") or "").strip() or None
+            raise NmChainError(
+                str(message or f"nmchain returned {response.status_code}"),
+                status=response.status_code,
+                code=code,
+                payload=payload if isinstance(payload, dict) else None,
+            )
 
         if not isinstance(payload, dict):
             raise NmChainError("nmchain response was not a JSON object")
