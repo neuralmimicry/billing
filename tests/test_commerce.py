@@ -15,45 +15,71 @@ from billing_service.nmchain_client import NmChainError
 
 
 class Ledger:
+    """In-memory stand-in for the nmchain contract Billing relies on.
+
+    Like nmchain with ``request_conflict_v1``, an id is deduplicated per
+    operation: a repeat of the same operation replays the original entry,
+    and a repeat with a different operation is a 409 ``request_id_conflict``.
+    Every response carries the entry the id created, with its ``type``.
+    """
+
     def __init__(self):
         self.balance = 0
         self.events = {}
         self.fail = False
         self.lose_capture_response = False
         self.lose_debit_response = False
+        # Older nmchain releases answered a reused id for a different
+        # operation with duplicate: true and the original entry.
+        self.swallow_conflicts = False
 
     def health(self):
-        return {"features": ["atomic_cashout_v1", "idempotent_entry_v1"]}
+        return {"features": ["atomic_cashout_v1", "idempotent_entry_v1", "request_conflict_v1"]}
 
     def account_snapshot(self, *args):
         return {"balance": self.balance, "paid_balance": self.balance, "available": self.balance}
 
+    def _record(self, key, fingerprint, make_entry):
+        if key in self.events:
+            recorded, entry = self.events[key]
+            if recorded != fingerprint and not self.swallow_conflicts:
+                raise NmChainError("request_id_conflict", status=409, code="request_id_conflict")
+            return {"duplicate": True, "entry": entry}
+        entry = make_entry()
+        self.events[key] = (fingerprint, entry)
+        return {"duplicate": False, "entry": entry}
+
     def capture_payment(self, user, **values):
         if self.fail:
             raise NmChainError("offline")
-        key = values["request_id"]
-        if key not in self.events:
+
+        def make_entry():
             self.balance += values["tokens"]
-            self.events[key] = values
+            return {"type": "topup", "account_id": user, "delta": values["tokens"], "shortfall": 0}
+
+        result = self._record(values["request_id"], ("payment", user, values["tokens"], values.get("payment_id")), make_entry)
         if self.lose_capture_response:
             self.lose_capture_response = False
             raise NmChainError("acknowledgement lost")
-        return {"duplicate": True}
+        return result
 
     def apply_token(self, scope, user, **values):
         if self.fail:
             raise NmChainError("offline")
-        key = values["request_id"]
-        if key not in self.events:
-            delta = values["delta"]
+        entry_type, requested = values["entry_type"], values["delta"]
+
+        def make_entry():
+            delta = requested
             if delta < 0 and self.balance < -delta:
                 delta = 0
             self.balance += delta
-            self.events[key] = {"delta": delta, "shortfall": abs(values["delta"] - delta)}
+            return {"type": entry_type if delta else "adjust", "account_id": user, "delta": delta, "shortfall": abs(requested - delta)}
+
+        result = self._record(values["request_id"], ("token", scope, user, entry_type, requested), make_entry)
         if self.lose_debit_response:
             self.lose_debit_response = False
             raise NmChainError("acknowledgement lost")
-        return {"entry": self.events[key]}
+        return result
 
 
 @pytest.fixture
@@ -303,6 +329,35 @@ def test_insufficient_paid_tokens_never_calls_card_provider(commerce):
     ledger.balance = 10
     assert issue(client, refund_id).status_code == 409
     assert ledger.balance == 10
+
+
+def test_refund_clawback_needs_its_own_cashout_entry(commerce, monkeypatch):
+    """IDPAY-G01: a debit that pre-claimed the clawback id is not the clawback.
+
+    On a ledger that answers a reused id as a duplicate, the old check only
+    compared the amount, so the card was refunded while paid tokens stayed
+    spendable.
+    """
+    client, engine, ledger, _ = commerce
+    ledger.swallow_conflicts = True
+    _, refund_id = paid_refund(client)
+    ledger.apply_token("user", "alice", entry_type="debit", delta=-100, request_id=f"cardstream-refund-debit:{refund_id}", meta={})
+    calls = provider(monkeypatch)
+    response = issue(client, refund_id)
+    assert response.status_code == 409
+    assert response.get_json()["status"] == "manual_review"
+    assert calls == []
+    with engine.connect() as conn:
+        assert conn.execute(select(refunds.c.status)).scalar_one() == "manual_review"
+
+
+def test_sale_is_not_marked_paid_on_an_id_held_by_another_operation(commerce):
+    client, engine, ledger, _ = commerce
+    ledger.swallow_conflicts = True
+    order_id = purchase(client).get_json()["order"]["id"]
+    ledger.apply_token("user", "alice", entry_type="debit", delta=0, request_id=f"cardstream-sale:{order_id}", meta={})
+    assert callback(client, order_id).status_code == 503
+    assert client.get(f"/api/billing/orders/{order_id}").get_json()["order"]["status"] != "paid"
 
 
 def test_temporary_password_and_untrusted_origins_are_blocked(commerce):
