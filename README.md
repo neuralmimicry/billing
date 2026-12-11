@@ -147,7 +147,7 @@ Compatibility behaviour during rollout:
 - if Billing is pointed at an older Customers payload without `service_access`, authenticated human users still fall back to `billing:use`
 - Customers-issued service-account bearer tokens never inherit that human fallback and must be granted `service_access.billing` explicitly
 - global `admin` role or `admin` group still fall back to `billing:control`
-- development headers can inject `X-Debug-Service-Access: billing=control` for local verification
+- development headers (`X-Debug-User`, `X-Debug-Role`, `X-Debug-Groups`, `X-Debug-Active-Team`, `X-Debug-Service-Access`) are read only in local development mode (`BILLING_AUTH_OPEN=1` with `BILLING_DEV_MODE=1`); in every other mode a request carrying any of them gets `403 debug_headers_rejected`
 
 ## Billing Intelligence dashboards
 
@@ -260,7 +260,9 @@ Core runtime variables:
 - `BILLING_TOKEN_BTC_RATE`
 - `BILLING_APP_TOKENS`
 - `BILLING_REQUIRE_CUSTOMERS`
-- `BILLING_AUTH_OPEN`
+- `BILLING_AUTH_OPEN` (development only; see below)
+- `BILLING_DEV_MODE` (explicit development flag; required by `BILLING_AUTH_OPEN`)
+- `BILLING_ENVIRONMENT` (set `production` in production; `NM_ENVIRONMENT=production` is honoured too)
 - `BILLING_CORS_ORIGINS`
 
 Customers integration:
@@ -315,6 +317,7 @@ Development example using an open auth stub:
 
 ```bash
 export BILLING_APP_TOKENS='refiner=dev-refiner-token'
+export BILLING_DEV_MODE=1
 export BILLING_AUTH_OPEN=1
 export BILLING_CHAIN_API_BASE='http://127.0.0.1:9080'
 export BILLING_CHAIN_API_TOKEN='dev-chain-token'
@@ -325,6 +328,25 @@ Health check:
 
 ```bash
 curl http://127.0.0.1:5020/api/health
+```
+
+### Development mode can never run in production
+
+Open auth trusts `X-Debug-*` request headers for the caller's identity and service access, so a reachable open-auth Billing hands `billing:control` to anyone. Billing therefore refuses to start (it raises `UnsafeConfigurationError` before serving a request) when:
+
+- `BILLING_AUTH_OPEN` is set without the explicit `BILLING_DEV_MODE=1` flag; or
+- `BILLING_DEV_MODE` or `BILLING_AUTH_OPEN` is set and any production marker is present:
+  - the image build profile file `/etc/neuralmimicry/billing-build-profile` says anything other than `development`/`dev`/`test` (or cannot be read); every image built from the `Containerfile` writes `production` there unless the build passes `--build-arg BILLING_BUILD_PROFILE=development`;
+  - `BILLING_ENVIRONMENT` or `NM_ENVIRONMENT` is `production` or `prod`.
+
+Outside development mode, requests that carry any `X-Debug-*` header Billing knows are answered `403 {"error": "debug_headers_rejected"}` and logged. The vega edge guard that rejects `X-Debug-Service-Access` (swarmhpc PR #251) stays in place as defence in depth.
+
+`/api/health` reports `auth_open` and `dev_mode`.
+
+A local development image:
+
+```bash
+podman build --build-arg BILLING_BUILD_PROFILE=development -t billing:dev -f Containerfile .
 ```
 
 ## Container build

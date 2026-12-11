@@ -16,6 +16,7 @@ def _new_budget_app(monkeypatch, tmp_path):
         "refiner=refiner-test-token,conductor=conductor-test-token,continuum=continuum-test-token",
     )
     monkeypatch.setenv("BILLING_AUTH_OPEN", "1")
+    monkeypatch.setenv("BILLING_DEV_MODE", "1")
     monkeypatch.setenv("BILLING_REQUIRE_CUSTOMERS", "0")
     app = create_app()
     app.config["TESTING"] = True
@@ -37,6 +38,7 @@ def test_schema_command_creates_budget_tables_idempotently(monkeypatch, tmp_path
     monkeypatch.delenv("BILLING_DATABASE_URL", raising=False)
     monkeypatch.setenv("BILLING_APP_TOKENS", "refiner=refiner-test-token")
     monkeypatch.setenv("BILLING_AUTH_OPEN", "1")
+    monkeypatch.setenv("BILLING_DEV_MODE", "1")
     monkeypatch.setenv("BILLING_REQUIRE_CUSTOMERS", "0")
     app = create_app()
     app.config["TESTING"] = True
@@ -260,6 +262,7 @@ def test_unavailable_durable_storage_blocks_budget_mutations(monkeypatch, tmp_pa
     monkeypatch.delenv("BILLING_DATABASE_URL", raising=False)
     monkeypatch.setenv("BILLING_APP_TOKENS", "conductor=conductor-test-token")
     monkeypatch.setenv("BILLING_AUTH_OPEN", "1")
+    monkeypatch.setenv("BILLING_DEV_MODE", "1")
     monkeypatch.setenv("BILLING_REQUIRE_CUSTOMERS", "0")
     app = create_app()
     response = app.test_client().post(

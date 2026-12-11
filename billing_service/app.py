@@ -17,7 +17,7 @@ from .access import (
     can_use_billing,
     resolve_identity_service_access,
 )
-from .config import Settings
+from .config import DEBUG_HEADERS, Settings
 from .customers_client import CustomersClient, CustomersClientError
 from .dashboard_analytics import build_admin_dashboard, build_customer_dashboard, extract_observed_accounts
 from .infrastructure_budgets import BudgetError, create_budget, create_hold, disable_budget, get_hold, list_budget_events, list_budgets, reconcile_hold
@@ -44,6 +44,17 @@ def _settings() -> Settings:
     from flask import current_app
 
     return current_app.extensions["nm_settings"]
+
+
+def _dev_auth_open() -> bool:
+    """True only for explicit local development with open auth (G9).
+
+    ``Settings.from_env`` already refuses ``BILLING_AUTH_OPEN`` without
+    ``BILLING_DEV_MODE`` and in production. Checking both flags again here keeps
+    the X-Debug-* paths closed even for a ``Settings`` built some other way.
+    """
+    settings = _settings()
+    return bool(settings.auth_open and settings.dev_mode)
 
 
 def _chain() -> Optional[NmChainClient]:
@@ -178,7 +189,7 @@ def _require_chain() -> NmChainClient:
 
 
 def _identity_from_request() -> Optional[Dict[str, Any]]:
-    if _settings().auth_open:
+    if _dev_auth_open():
         user = (request.headers.get("X-Debug-User") or "developer").strip()
         role = (request.headers.get("X-Debug-Role") or "admin").strip() or "admin"
         groups = _coerce_identity_groups(request.headers.get("X-Debug-Groups"))
@@ -209,7 +220,7 @@ def _identity_from_request() -> Optional[Dict[str, Any]]:
 def _verify_password(username: str, password: str) -> bool:
     client = _customers()
     if not client:
-        return _settings().auth_open
+        return _dev_auth_open()
     payload = client.verify_credentials(username, password)
     return bool(payload.get("authenticated"))
 
@@ -266,7 +277,7 @@ def _resolve_known_user(username: str) -> Optional[Dict[str, Any]]:
         if payload_user == cleaned or record_user == cleaned:
             return payload
         return None
-    if _settings().auth_open:
+    if _dev_auth_open():
         return {
             "authenticated": True,
             "user": cleaned,
@@ -339,7 +350,7 @@ def _normalize_identity(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str,
         },
         # The debug override exists for auth-open development only. Honouring it
         # behind Customers let any signed-in user claim billing:control.
-        debug_value=request.headers.get("X-Debug-Service-Access") if _settings().auth_open else None,
+        debug_value=request.headers.get("X-Debug-Service-Access") if _dev_auth_open() else None,
     )
     billing_access = str((service_access.get("billing") or {}).get("access_level") or "").strip().lower() or "none"
     return {
@@ -665,6 +676,11 @@ def _execute_transfer(
 
 def create_app() -> Flask:
     settings = Settings.from_env()
+    if settings.auth_open:
+        logger.warning(
+            "billing is running in DEVELOPMENT mode with open auth: X-Debug-* headers "
+            "set the caller's identity and service access. Never expose this process."
+        )
     app = Flask(__name__)
     app.extensions["nm_settings"] = settings
     app.extensions["nm_chain"] = NmChainClient.from_env()
@@ -676,6 +692,19 @@ def create_app() -> Flask:
 
     @app.before_request
     def _before_request() -> Optional[Response]:
+        if not settings.auth_open:
+            # Outside development nothing reads these headers. Reject them so a
+            # caller that bypasses the vega edge guard learns nothing and every
+            # attempt is logged (G9, swarmhpc PR #251).
+            present = [name for name in DEBUG_HEADERS if name in request.headers]
+            if present:
+                logger.warning(
+                    "rejected request carrying development headers %s: %s %s",
+                    ",".join(present),
+                    request.method,
+                    request.path,
+                )
+                return jsonify({"error": "debug_headers_rejected"}), 403
         if request.method == "OPTIONS":
             return make_response("", 204)
         return None
@@ -756,6 +785,7 @@ def create_app() -> Flask:
                 "nmchain_enabled": bool(_chain()),
                 "customers_enabled": bool(_customers()),
                 "auth_open": settings.auth_open,
+                "dev_mode": settings.dev_mode,
                 "app_tokens_configured": sorted(settings.app_tokens.keys()),
             }
         )

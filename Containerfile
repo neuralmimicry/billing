@@ -39,6 +39,15 @@ WORKDIR /app
 
 COPY --from=builder /opt/venv /opt/venv
 
+# Every image is a production build unless a developer explicitly passes
+# --build-arg BILLING_BUILD_PROFILE=development. Billing refuses to start with
+# BILLING_AUTH_OPEN or BILLING_DEV_MODE when this file says production (G9).
+ARG BILLING_BUILD_PROFILE=production
+RUN mkdir -p /etc/neuralmimicry \
+    && printf '%s\n' "${BILLING_BUILD_PROFILE}" > /etc/neuralmimicry/billing-build-profile \
+    && chmod 0444 /etc/neuralmimicry/billing-build-profile
+LABEL io.neuralmimicry.billing.build-profile="${BILLING_BUILD_PROFILE}"
+
 EXPOSE 5020
 CMD ["python", "-m", "billing_service"]
 
