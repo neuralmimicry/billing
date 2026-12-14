@@ -607,6 +607,7 @@ class FakeCustomersClient:
 def _build_app(monkeypatch, *, auth_open=True, customers_client=None, chain=None):
     monkeypatch.setenv("BILLING_APP_TOKENS", "refiner=test-refiner-token")
     monkeypatch.setenv("BILLING_AUTH_OPEN", "1" if auth_open else "0")
+    monkeypatch.setenv("BILLING_DEV_MODE", "1" if auth_open else "0")
     monkeypatch.setenv("BILLING_REQUIRE_CUSTOMERS", "0")
     monkeypatch.setenv("BILLING_CHAIN_API_BASE", "http://nmchain.test")
     monkeypatch.setenv("BILLING_CHAIN_API_TOKEN", "test-chain-token")
@@ -1051,5 +1052,11 @@ def test_debug_service_access_header_is_ignored_behind_customers(monkeypatch):
         },
     )
 
+    # G9: outside development the header is rejected outright, before any
+    # identity is resolved, and the same request without it is still forbidden.
     assert response.status_code == 403
-    assert response.get_json()["error"] == "forbidden"
+    assert response.get_json()["error"] == "debug_headers_rejected"
+
+    plain = client.get("/api/billing/dashboard/admin", headers={"Authorization": "Bearer alice-token"})
+    assert plain.status_code == 403
+    assert plain.get_json()["error"] == "forbidden"
