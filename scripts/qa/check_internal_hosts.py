@@ -41,7 +41,9 @@ leaves few enough candidates to try them all. They live in the private site list
     its file nor its line. A maintainer who has the list repeats the command with --show.
 
 Tokens are runs of [a-z0-9] in the lower-cased text, so "Node-AB01_x" yields "node",
-"ab01" and "x". To add a name, append the output of `--hash NAME` and keep the file sorted.
+"ab01" and "x". The words of a mixed-case name count as well: "PoolAB01" also yields
+"ab01". A name glued to lower-case text ("poolab01") is not found. To add a name, append
+the output of `--hash NAME` and keep the file sorted.
 
 Allowed: 127/8, 0.0.0.0, the RFC 5737 documentation ranges (192.0.2/24, 198.51.100/24,
 203.0.113/24, which are not private anyway), the k3s default pod and service ranges
@@ -86,6 +88,8 @@ To see it, a maintainer checks out this commit on a machine that has the list in
     python3 scripts/qa/check_internal_hosts.py {args}"""
 HOME = re.compile(r"(?:^|(?<=[\s\"'`=:(\[,;|>]))/(?:home|Users)/([A-Za-z_][\w.-]*)")
 TOKEN = re.compile(r"[a-z0-9]+")
+# Where a new word starts inside a mixed-case name: "LlamaCppAB01", "Ab01Pool", "GPUAb01".
+CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 # A \n, \t, \r or \b escape in a string or a regular expression glues its letter to the
 # next word ("\nhost" would read as "nhost"), so text is also read with escapes blanked.
 ESCAPE = re.compile(r"\\[bnrt]")
@@ -149,6 +153,10 @@ class Checker:
             hit = self.cache[token] = sha(token) in self.deny
         return hit
 
+    def names_host(self, text):
+        """True when a token of TEXT, or a word of a mixed-case name in it, is on the denylist."""
+        return any(self.denied(t) for s in (text, CAMEL.sub(" ", text)) for t in set(TOKEN.findall(s.lower())))
+
     def findings(self, text):
         """The kinds of finding in TEXT (one line, or a path)."""
         if PRAGMA in text:
@@ -177,7 +185,7 @@ class Checker:
         for m in HOME.finditer(text):
             if m.group(1).lower() not in PLACEHOLDER_USERS:
                 kinds.append("home directory path")
-        if any(self.denied(t) for t in set(TOKEN.findall(text.lower()))):
+        if self.names_host(text):
             kinds.append("internal host name (hashed denylist)")
         if self.on_site_list(text):
             kinds.append(SITE)
@@ -210,7 +218,7 @@ class Checker:
             return False
         if "/home/" in text or "/Users/" in text or IPV4.search(text) or OCTETS.search(text):
             return False
-        return not any(self.denied(t) for t in set(TOKEN.findall(text.lower())))
+        return not self.names_host(text)
 
 
 def git(*args):
@@ -272,6 +280,9 @@ def self_test(checker):
         "cd /Users/" + "someone/x",
         "host=" + canary.upper() + "-1",
         "node-" + canary + "_mpi0",
+        "LlamaCpp" + canary.upper(),
+        canary.capitalize() + "Pool",
+        "GPU" + canary.capitalize(),
         '"a\\n' + canary + ' x\\n"',
         '"\\n' + dot.join(["192", "168", "77", "7"]) + '"',
         "agent-" + "-".join(["192", "168", "77", "7"]),
