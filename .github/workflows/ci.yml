@@ -3,9 +3,20 @@ name: CI
 on:
   pull_request:
   push:
+    # Other branches are checked by their pull request. Main must keep its own
+    # run: Conductor's production gate reads the latest run of ci.yml on main.
+    branches: [main]
+  # Run by hand on a branch to publish its image for a sandbox.
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# A new push to a pull request replaces its older run. Any other run has a
+# group of its own, so it is never cancelled here.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   python:
@@ -93,16 +104,17 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry
-        if: github.event_name == 'push'
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      # Every pushed branch publishes an immutable sha- image so a reviewed
-      # branch can be deployed to an isolated sandbox namespace by digest.
-      # Only main moves the mutable latest tag that production follows.
+      # Each main commit publishes an immutable sha- image. So does a run by
+      # hand on a reviewed branch, which can then be deployed to an isolated
+      # sandbox namespace by digest. A pull request publishes nothing. Only
+      # main moves the mutable latest tag that production follows.
       - name: Select image tags
         id: tags
         shell: bash
@@ -123,7 +135,7 @@ jobs:
           context: .
           file: ./Containerfile
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name == 'push' }}
+          push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.tags.outputs.list }}
           labels: |
             org.opencontainers.image.source=https://github.com/neuralmimicry/billing
