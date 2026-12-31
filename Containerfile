@@ -1,5 +1,5 @@
 ARG TARGET_PAGE_SIZE=4k
-FROM python:3.13-slim AS builder
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -7,12 +7,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /build
 
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md requirements.txt requirements-build.txt ./
 COPY billing_service ./billing_service
 
-RUN python -m venv /opt/venv \
-    && /opt/venv/bin/pip install --upgrade pip setuptools wheel \
-    && /opt/venv/bin/pip install . \
+# pip and the build tools stay in /opt/build, so the final image does not have them.
+RUN python -m venv /opt/build \
+    && /opt/build/bin/pip install --require-hashes --only-binary=:all: -r requirements-build.txt \
+    && python -m venv --without-pip /opt/venv \
+    && /opt/build/bin/pip --python /opt/venv/bin/python install --require-hashes --only-binary=:all: -r requirements.txt \
+    && /opt/build/bin/pip wheel --no-deps --no-build-isolation --wheel-dir /tmp/wheel . \
+    && /opt/build/bin/pip --python /opt/venv/bin/python install --no-deps /tmp/wheel/*.whl \
+    && /opt/build/bin/pip --python /opt/venv/bin/python check \
     && /opt/venv/bin/python - <<'PY'
 import compileall
 import pathlib
@@ -27,13 +32,16 @@ for cache_dir in sorted(package_dir.rglob("__pycache__"), reverse=True):
     shutil.rmtree(cache_dir)
 PY
 
-FROM python:3.13-slim
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
 ARG TARGET_PAGE_SIZE
 LABEL org.opencontainers.image.page-size="${TARGET_PAGE_SIZE}"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:${PATH}"
+
+# The service never installs packages, so the pip of the base image goes too.
+RUN python -m pip uninstall --yes --quiet pip
 
 WORKDIR /app
 

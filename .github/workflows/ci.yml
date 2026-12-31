@@ -57,7 +57,7 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: requirements*.txt
 
       - name: Select Python binary
         run: |
@@ -73,8 +73,13 @@ jobs:
 
       - name: Install dependencies
         run: |
-          "$PYTHON_BIN" -m pip install --upgrade pip
-          "$PYTHON_BIN" -m pip install -e .[dev]
+          "$PYTHON_BIN" -m pip install --require-hashes --only-binary=:all: -r requirements-build.txt
+          "$PYTHON_BIN" -m pip install --require-hashes --only-binary=:all: -r requirements-dev.txt
+          "$PYTHON_BIN" -m pip install --no-deps --no-build-isolation -e .
+          "$PYTHON_BIN" -m pip check
+
+      - name: Check that the pinned packages fit pyproject.toml
+        run: bash scripts/update-pins.sh --check
 
       - name: Run tests
         run: |
