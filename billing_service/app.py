@@ -448,8 +448,6 @@ def _login_redirect() -> Response:
 
 def _api_origin_hint() -> str:
     host = (request.headers.get("X-Forwarded-Host") or request.host or "").strip()
-    if host == "api.neuralmimicry.ai":
-        return "api.neuralmimicry.ai via vega -> spirit"
     return host or "billing.internal"
 
 
@@ -694,8 +692,8 @@ def create_app() -> Flask:
     def _before_request() -> Optional[Response]:
         if not settings.auth_open:
             # Outside development nothing reads these headers. Reject them so a
-            # caller that bypasses the vega edge guard learns nothing and every
-            # attempt is logged (G9, swarmhpc PR #251).
+            # caller that bypasses the edge proxy guard learns nothing and every
+            # attempt is logged (G9).
             present = [name for name in DEBUG_HEADERS if name in request.headers]
             if present:
                 logger.warning(

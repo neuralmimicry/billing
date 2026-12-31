@@ -32,8 +32,8 @@ Public traffic:
 
 1. `https://neuralmimicry.ai` renders the commercial frontend
 2. The frontend calls `https://api.neuralmimicry.ai`
-3. Traffic enters through `vega.neuralmimicry.ai`
-4. Internal routing continues to `spirit.neuralmimicry.ai` and the tenant Kubernetes workloads
+3. Traffic enters through the edge proxy
+4. Internal routing continues to the cluster gateway and the tenant Kubernetes workloads
 5. Refiner proxies `/api/tokens` and `/api/tokens/ledger` to Billing when configured
 
 Internal service dependencies:
@@ -339,7 +339,7 @@ Open auth trusts `X-Debug-*` request headers for the caller's identity and servi
   - the image build profile file `/etc/neuralmimicry/billing-build-profile` says anything other than `development`/`dev`/`test` (or cannot be read); every image built from the `Containerfile` writes `production` there unless the build passes `--build-arg BILLING_BUILD_PROFILE=development`;
   - `BILLING_ENVIRONMENT` or `NM_ENVIRONMENT` is `production` or `prod`.
 
-Outside development mode, requests that carry any `X-Debug-*` header Billing knows are answered `403 {"error": "debug_headers_rejected"}` and logged. The vega edge guard that rejects `X-Debug-Service-Access` (swarmhpc PR #251) stays in place as defence in depth.
+Outside development mode, requests that carry any `X-Debug-*` header Billing knows are answered `403 {"error": "debug_headers_rejected"}` and logged. The edge proxy guard that rejects `X-Debug-Service-Access` stays in place as defence in depth.
 
 `/api/health` reports `auth_open` and `dev_mode`.
 

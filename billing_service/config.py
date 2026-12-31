@@ -18,7 +18,7 @@ PRODUCTION_MARKER_ENVS = ("BILLING_ENVIRONMENT", "NM_ENVIRONMENT")
 PRODUCTION_VALUES = frozenset({"production", "prod"})
 
 # Request headers that only development mode reads. Outside it they are
-# rejected, mirroring the vega edge guard (swarmhpc PR #251).
+# rejected, mirroring the edge proxy guard.
 DEBUG_HEADERS = (
     "X-Debug-User",
     "X-Debug-Role",

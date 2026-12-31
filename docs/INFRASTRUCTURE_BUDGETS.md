@@ -13,8 +13,8 @@ An authenticated Billing control user creates a budget with
 
 ```json
 {
-  "idempotency_key": "qc04-maintenance-2026-10",
-  "name": "qc04/qc05 maintenance capacity",
+  "idempotency_key": "compute-maintenance-2026-10",
+  "name": "compute maintenance capacity",
   "currency": "USD",
   "ceiling_minor": 25000,
   "providers": ["aws", "gcp"],
