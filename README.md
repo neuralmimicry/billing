@@ -355,6 +355,15 @@ podman build --build-arg BILLING_BUILD_PROFILE=development -t billing:dev -f Con
 podman build -t ghcr.io/neuralmimicry/billing:latest -f Containerfile .
 ```
 
+The image and CI install exact package versions, checked by hash, from `requirements.txt`, `requirements-dev.txt` and `requirements-build.txt`. `pyproject.toml` still says which versions are allowed.
+
+```bash
+scripts/update-pins.sh          # newest allowed versions and newest base image
+scripts/update-pins.sh --keep   # after a change to the dependencies in pyproject.toml
+```
+
+Commit the result and open a pull request. CI fails when the files do not fit `pyproject.toml`.
+
 ## Continuum deployment
 
 Tenant playbook:
