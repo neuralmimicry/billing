@@ -25,6 +25,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from .access import can_control_billing, can_use_billing
 from .customers_client import CustomersClientError
+from .database_errors import database_address, database_error_reason
 from .nmchain_client import LedgerConflictError, NmChainError, verified_entry
 
 metadata = MetaData()
@@ -551,23 +552,25 @@ def register_commerce(app):
     database_url = os.getenv("BILLING_DATABASE_URL", "").strip()
     if database_url:
         # Production commerce records live in Continuum PostgreSQL, never a pod file.
-        if not database_url.startswith("postgresql+psycopg://"):
-            raise ValueError("BILLING_DATABASE_URL must use postgresql+psycopg://")
-        app.extensions["commerce_engine"] = create_engine(database_url, pool_pre_ping=True)
+        app.extensions["commerce_engine"] = create_engine(database_address(database_url), pool_pre_ping=True)
     app.register_blueprint(bp)
 
     @app.cli.command("init-commerce-db")
     def init_commerce_db():
         """Create the initial commerce schema in the configured PostgreSQL database."""
         engine = _engine()
-        with engine.begin() as connection:
-            if connection.dialect.name == "postgresql":
-                # Each Billing replica runs this init command before serving.
-                # Serialize create_all so simultaneous pod starts cannot race
-                # while checking and creating the same tables.
-                connection.execute(text("SELECT pg_advisory_xact_lock(:namespace, :object)"),
-                                   {"namespace": 90210, "object": 5020})
-            metadata.create_all(bind=connection)
+        try:
+            with engine.begin() as connection:
+                if connection.dialect.name == "postgresql":
+                    # Each Billing replica runs this init command before serving.
+                    # Serialize create_all so simultaneous pod starts cannot race
+                    # while checking and creating the same tables.
+                    connection.execute(text("SELECT pg_advisory_xact_lock(:namespace, :object)"),
+                                       {"namespace": 90210, "object": 5020})
+                metadata.create_all(bind=connection)
+        except SQLAlchemyError as error:
+            reason = database_error_reason(error)
+            raise click.ClickException(f"The commerce schema could not be prepared: {reason}") from None
         click.echo("Commerce schema ready.")
 
     register_error_handlers(app)
