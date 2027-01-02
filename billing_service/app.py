@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import secrets
 import uuid
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import urlencode
 
-from flask import Flask, Response, current_app, jsonify, make_response, redirect, render_template, request, send_from_directory
+from flask import Flask, Response, current_app, jsonify, make_response, redirect, render_template, request, send_from_directory, url_for
 
 from .access import (
     SERVICE_ACCESS_CONTROL,
@@ -714,6 +716,17 @@ def create_app() -> Flask:
     @app.route("/billing/assets/<path:filename>")
     def billing_dashboard_asset(filename: str) -> Response:
         return send_from_directory(app.static_folder, filename, max_age=settings.dashboard_asset_cache_seconds)
+
+    asset_versions = {
+        item.name: hashlib.sha256(item.read_bytes()).hexdigest()[:12]
+        for item in Path(app.static_folder).iterdir()
+        if item.is_file()
+    }
+
+    @app.template_global()
+    def dashboard_asset_url(filename: str) -> str:
+        # A new page must never run with an old script from the browser's cache.
+        return url_for("billing_dashboard_asset", filename=filename, v=asset_versions[filename])
 
     @app.route("/billing")
     def billing_dashboard_customer() -> Response:
