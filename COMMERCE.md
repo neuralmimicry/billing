@@ -5,6 +5,9 @@ balance ledger. Apply the initial schema with
 `flask --app billing_service.app:create_app init-commerce-db` in the configured
 Python environment. See `commerce.env.example` for server configuration.
 
+Special characters in the user name or password of `BILLING_DATABASE_URL` must be
+percent-encoded. Error messages about the database give a short reason.
+
 ## Routes
 
 All customer routes require `billing:use`; operator routes require `billing:control`.

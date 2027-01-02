@@ -4,13 +4,11 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{{ dashboard_title }}</title>
-    <link rel="stylesheet" href="{{ url_for('billing_dashboard_asset', filename='dashboard.css') }}">
-    <script>
-      window.NM_BILLING_DASHBOARD = {{ dashboard_bootstrap | tojson }};
-    </script>
-    <script src="{{ url_for('billing_dashboard_asset', filename='dashboard.js') }}" defer></script>
+    <link rel="stylesheet" href="{{ dashboard_asset_url('dashboard.css') }}">
+    <script src="{{ dashboard_asset_url('dashboard.js') }}" defer></script>
   </head>
-  <body class="nm-billing-body nm-billing-{{ dashboard_kind }}">
+  {# tojson writes <, >, & and ' as \u codes, so its text is safe in an attribute with single quotes. #}
+  <body class="nm-billing-body nm-billing-{{ dashboard_kind }}" data-dashboard='{{ dashboard_bootstrap | tojson }}'>
     <div class="nm-atmosphere" aria-hidden="true"></div>
     <div class="nm-shell">
       <aside class="nm-rail">

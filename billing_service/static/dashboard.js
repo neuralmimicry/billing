@@ -1,9 +1,17 @@
 (function () {
   "use strict";
 
-  const config = window.NM_BILLING_DASHBOARD || {};
+  const config = readConfig();
   const state = { payload: null, loading: false };
   const numberFormat = new Intl.NumberFormat("en-GB");
+
+  function readConfig() {
+    try {
+      return JSON.parse(document.body.dataset.dashboard) || {};
+    } catch (_error) {
+      return {};
+    }
+  }
 
   function byId(id) {
     return document.getElementById(id);
@@ -714,7 +722,11 @@
       refreshButton.textContent = "Refreshing";
     }
     try {
-      const response = await fetch(config.endpoints?.data || "/api/billing/dashboard/customer", {
+      if (!config.endpoints?.data) {
+        // Never guess: the operator page would show one customer's data.
+        throw new Error("This page came without its settings. Please reload it.");
+      }
+      const response = await fetch(config.endpoints.data, {
         credentials: "same-origin",
         headers: { Accept: "application/json" },
       });
